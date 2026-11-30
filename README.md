@@ -1,4 +1,4 @@
-# apple-container (OpenCode V2 plugin)
+# opencode-sandbox-apple-container
 
 The agent keeps OpenCode's own tools, `shell`, `read`, `write`, `edit`, `patch`, `glob` and `grep`,
 with the same names, descriptions, inputs, outputs and messages. But they act on an Apple container
@@ -93,4 +93,3 @@ TUI and type `/container` to check that it loaded. If it doesn't show up, add th
   Most distro images have them.
 - The picker needs the TUI. Headless runs (`opencode run`) time out unless `autoSelectSingle` is
   on and exactly one container is running.
-# opencode-sandbox-apple-container

@@ -1,0 +1,14 @@
+{
+  "name": "opencode-apple-container",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.ts",
+    "./tui": "./tui.ts",
+    "./rpc": "./rpc.ts"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.4.3"
+  }
+}
