@@ -99,9 +99,9 @@ export default Plugin.define({
         const mount = await context.ui.dialog.select<MountMode>({
           title: `Share ${defaults.projectDir} with the container?`,
           options: [
-            { title: "Read-write", value: "rw", description: "Same path inside the container; the agent can edit your files" },
-            { title: "Read-only", value: "ro", description: "Same path inside the container; the agent can only read" },
-            { title: "Don't share", value: "none", description: "The container starts empty; the project's paths won't exist" },
+            { title: "Read-write", value: "rw", description: `Mounted at ${defaults.mountTarget}; the agent can edit your files` },
+            { title: "Read-only", value: "ro", description: `Mounted at ${defaults.mountTarget}; the agent can only read` },
+            { title: "Don't share", value: "none", description: "The container starts empty" },
           ],
         })
         if (answeredElsewhere) return undefined

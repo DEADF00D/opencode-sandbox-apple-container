@@ -3,11 +3,28 @@
 The agent keeps OpenCode's own tools, `shell`, `read`, `write`, `edit`, `patch`, `glob` and `grep`,
 with the same names, descriptions, inputs, outputs and messages. But they act on an Apple container
 instead of your Mac. Nothing tells the model it's in a container: from its side, it's simply working
-on a Linux machine where your project lives at its usual path.
+on a Linux machine where your project lives at `/workspace`.
 
 The first time a session needs one of these tools, the TUI asks you to **pick a running container or
-create a new one**. New containers mount the project folder at the **same path** as on your Mac, so
-every path the model sees is real inside the container.
+create a new one**. New containers mount your project at `/workspace`, with the working directory at
+the matching subfolder.
+
+## What the model sees
+
+**Only container paths.** Tools take and return container paths. In addition, every request sent to
+the model provider is rewritten before it leaves opencode, so that no path from your Mac remains.
+The rewrite covers:
+
+- opencode's environment block: working directory, workspace root, temp folder and platform (shown
+  as `linux`);
+- paths of instruction files and skills, with your home folder mapped to the container's home;
+- the shell tool's "full output saved to …" files, which appear under `/tmp/.opencode-shell`. The
+  `read` tool can open them, and containers the plugin creates also mount them there read-only;
+- anything else that mentions your project or home folder, including the output of your own `!`
+  commands.
+
+Before a container is picked, the paths a new container would get (`/workspace/...`) are already
+used, so nothing changes from the model's point of view when one is attached.
 
 ## How it works
 
@@ -25,9 +42,9 @@ every path the model sees is real inside the container.
 - **Removed:** the `worktree_*` tools, which manage git worktrees on your Mac. File access from Code
   Mode's `Bun.file`/`fs` globals is denied, so no tool reaches your Mac's files. Web, MCP, skills and
   subagents work as usual.
-- **Paths in existing containers:** if you pick a container that mounts the project somewhere else
-  (for example at `/work`), file tool paths are translated both ways. Shell commands only get their
-  working directory translated, so paths typed inside a command aren't.
+- **Existing containers:** if you pick one that mounts the project somewhere else (for example at
+  `/work`), that becomes the path the model sees. If it doesn't mount the project at all, the model
+  works in the container's working directory.
 
 ## Install
 
@@ -52,6 +69,7 @@ TUI and type `/container` to check that it loaded. If it doesn't show up, add th
       "autoSelectSingle": false,           // skip the picker if exactly one container runs
       "pickTimeout": 600,                  // seconds to wait for a pick
       "defaultImage": "ubuntu:24.04",      // suggested image for new containers
+      "mountTarget": "/workspace",         // where new containers mount the project
       "cpus": 4,                           // new containers (Apple's default: 4)
       "memory": "4G",                      // new containers (Apple's default: 1G)
       "runArgs": ["--publish", "3000:3000"] // any extra `container run` flags

@@ -46,6 +46,10 @@ export interface CreateOptions {
   mount: MountMode
   hostDir: string
   mountTarget: string
+  /** Working directory inside the container (defaults to mountTarget). */
+  workdir?: string
+  /** More folders to share, e.g. opencode's shell output directory. */
+  extraMounts?: { source: string; target: string; readonly?: boolean }[]
   cpus?: number
   memory?: string
   extraArgs?: string[]
@@ -172,7 +176,8 @@ export function makeCli(bin?: string) {
       "--label",
       `opencode.session=${o.session}`,
       ...(o.mount === "none" ? [] : ["--volume", `${o.hostDir}:${o.mountTarget}${o.mount === "ro" ? ":ro" : ""}`]),
-      ...(o.mount === "none" ? [] : ["--workdir", o.mountTarget]),
+      ...(o.mount === "none" ? [] : ["--workdir", o.workdir ?? o.mountTarget]),
+      ...(o.extraMounts ?? []).flatMap((m) => ["--volume", `${m.source}:${m.target}${m.readonly ? ":ro" : ""}`]),
       ...(o.cpus ? ["--cpus", String(o.cpus)] : []),
       ...(o.memory ? ["--memory", o.memory] : []),
       ...(o.extraArgs ?? []),

@@ -4,7 +4,7 @@
  */
 import { promises as fs } from "node:fs"
 import path from "node:path"
-import type { Cli, Mount } from "./cli.js"
+import type { Cli } from "./cli.js"
 
 export type Kind = "file" | "directory" | "missing"
 export interface DirEntry {
@@ -96,57 +96,42 @@ export const hostFiles: Files = {
   },
 }
 
-/** A path as opencode would resolve it, and where it lives in the container. */
+/** A path as the model names it (always a container path) and how permissions and messages show it. */
 export interface Target {
-  /** Absolute path in opencode's (host) view. */
+  /** Absolute path in the container. */
   absolute: string
   /** How permissions and messages name it: relative inside the project, absolute outside. */
   resource: string
-  /** The same file inside the container. */
+  /** The same path, for the file operations (identical to `absolute`). */
   inContainer: string
   /** Set when the path is outside the project, like opencode's external_directory boundary. */
   external?: { directory: string; resource: string }
 }
 
-/** Host ↔ container path translation from the container's folder mounts. */
+const within = (base: string, p: string) => base !== "/" && (p === base || p.startsWith(`${base.replace(/\/$/, "")}/`))
+
+/**
+ * The model's path namespace: the container's. `root` is where the project lives in the container, `cwd` the
+ * working directory (the opencode location inside the project), `home` the container user's home.
+ */
 export class PathMap {
   constructor(
-    readonly projectDir: string,
-    private readonly mounts: Mount[],
-    private readonly home = "/root",
+    readonly root: string,
+    readonly cwd: string,
+    readonly home = "/root",
   ) {}
-
-  toContainer(hostAbsolute: string) {
-    const m = this.longest(hostAbsolute, (x) => x.source)
-    return m ? m.destination.replace(/\/$/, "") + hostAbsolute.slice(m.source.replace(/\/$/, "").length) : hostAbsolute
-  }
-
-  toHost(containerAbsolute: string) {
-    const m = this.longest(containerAbsolute, (x) => x.destination)
-    return m ? m.source.replace(/\/$/, "") + containerAbsolute.slice(m.destination.replace(/\/$/, "").length) : containerAbsolute
-  }
 
   resolve(input: string, kind?: "file" | "directory"): Target {
     const raw = input === "~" ? this.home : input.startsWith("~/") ? path.posix.join(this.home, input.slice(2)) : input
-    const absolute = path.posix.resolve(this.projectDir, raw)
-    const inside = absolute === this.projectDir || absolute.startsWith(`${this.projectDir}/`)
-    const resource = inside ? path.posix.relative(this.projectDir, absolute) || "." : absolute
+    const absolute = path.posix.resolve(this.cwd, raw)
+    const inside = within(this.cwd, absolute) || within(this.root, absolute)
+    const resource = inside ? path.posix.relative(this.cwd, absolute) || "." : absolute
     const directory = kind === "directory" ? absolute : path.posix.dirname(absolute)
     return {
       absolute,
       resource,
-      inContainer: this.toContainer(absolute),
+      inContainer: absolute,
       ...(inside ? {} : { external: { directory, resource: path.posix.join(directory, "*") } }),
     }
-  }
-
-  private longest(p: string, key: (m: Mount) => string) {
-    return this.mounts
-      .filter((m) => m.kind === "folder")
-      .filter((m) => {
-        const base = key(m).replace(/\/$/, "")
-        return p === base || p.startsWith(`${base}/`)
-      })
-      .sort((a, b) => key(b).length - key(a).length)[0]
   }
 }

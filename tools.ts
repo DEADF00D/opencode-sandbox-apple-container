@@ -30,12 +30,11 @@ export interface Env {
 }
 
 export interface Deps {
-  projectDir: string
   /** The session's container. Throws a model-facing error when there is none. */
   env(ctx: Ctx): Promise<Env>
   assert(ctx: Ctx, request: { action: string; resources: string[]; save: string[]; metadata?: Record<string, unknown> }): Promise<void>
-  /** Files on this machine the model may read: opencode's shell output files. */
-  hostReadable: Set<string>
+  /** opencode's own shell output files: shown to the model under a container path, read from this machine. */
+  hostFile(containerPath: string): string | undefined
   /** Built-in executors, for inputs that never touch a filesystem (skill:// URIs). */
   original: Partial<Record<string, (input: any, ctx: any) => Promise<any>>>
 }
@@ -102,16 +101,14 @@ export function makeTools(deps: Deps) {
 
     let files: Files
     let target: Target
-    let toHost = (p: string) => p
-    const hostPath = path.resolve(deps.projectDir, input.path)
-    if (deps.hostReadable.has(hostPath)) {
+    const env = await deps.env(ctx)
+    target = env.map.resolve(input.path)
+    const host = deps.hostFile(target.absolute)
+    if (host) {
       files = hostFiles
-      target = { absolute: hostPath, resource: hostPath, inContainer: hostPath }
+      target = { ...target, inContainer: host, external: undefined }
     } else {
-      const env = await deps.env(ctx)
       files = env.files
-      toHost = (p) => env.map.toHost(p)
-      target = env.map.resolve(input.path)
       await external(ctx, target)
       await deps.assert(ctx, { action: "read", resources: [target.resource], save: ["*"] })
     }
@@ -121,7 +118,7 @@ export function makeTools(deps: Deps) {
       page = await readPage(files, target.inContainer, { resource: target.resource, hostAbsolute: target.absolute }, input)
     } catch (error) {
       passthrough(error)
-      if (error instanceof FileError && error.code === "ENOENT") fail(await notFound(files, input.path, target.inContainer, toHost))
+      if (error instanceof FileError && error.code === "ENOENT") fail(await notFound(files, input.path, target.inContainer))
       if (error instanceof ReadError) fail(error.message)
       fail(`Unable to read ${input.path}`)
     }
@@ -381,10 +378,10 @@ export function makeTools(deps: Deps) {
     }
     const truncated = found.length > limit
     const entries = found.slice(0, limit).map((rel) => ({
-      path: path.relative(deps.projectDir, env.map.toHost(path.posix.join(target.inContainer, rel))),
+      path: path.posix.relative(env.map.cwd, path.posix.join(target.inContainer, rel)),
       type: "file" as const,
     }))
-    const lines = entries.length === 0 ? ["No files found"] : entries.map((e) => path.resolve(deps.projectDir, e.path))
+    const lines = entries.length === 0 ? ["No files found"] : entries.map((e) => path.posix.resolve(env.map.cwd, e.path))
     if (truncated)
       lines.push(
         "",
@@ -442,14 +439,14 @@ export function makeTools(deps: Deps) {
     }
     const truncated = found.length > limit
     const matches = found.slice(0, limit).map((m) => ({
-      entry: { path: path.relative(deps.projectDir, env.map.toHost(path.posix.join(cwd, m.path))), type: "file" as const },
+      entry: { path: path.posix.relative(env.map.cwd, path.posix.join(cwd, m.path)), type: "file" as const },
       line: m.line,
       offset: m.offset,
       text: m.text,
       submatches: m.submatches,
     }))
     const rendered = render(
-      matches.map((m) => ({ ...m, entry: { ...m.entry, path: path.resolve(deps.projectDir, m.entry.path) } })),
+      matches.map((m) => ({ ...m, entry: { ...m.entry, path: path.posix.resolve(env.map.cwd, m.entry.path) } })),
       truncated,
     )
     return { output: matches, content: rendered.content, metadata: { matches: matches.length, truncated: rendered.truncated } }

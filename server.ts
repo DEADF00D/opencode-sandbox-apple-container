@@ -8,13 +8,15 @@
  *     inside the container through a small wrapper given to opencode as the shell;
  *   - the system prompt reports a Linux platform, and nothing tells the model about containers.
  * The first time a session needs one of these tools, the TUI asks the user to pick a running container or
- * create one. New containers mount the project at the same path, so every path the model sees is real.
+ * create one. New containers mount the project at /workspace. The model only ever sees container paths: tools take
+ * and return them, and every request to the model provider is rewritten so no path from this machine remains.
  *
  * Options (opencode.json(c), object form):
  *   bin               path to the `container` CLI (default /usr/local/bin/container or PATH)
  *   autoSelectSingle  skip the picker when exactly one container is running (default false)
  *   pickTimeout       seconds to wait for a pick before failing the call (default 600)
  *   defaultImage      image suggested for new containers (default "ubuntu:24.04")
+ *   mountTarget       where new containers mount the project (default "/workspace")
  *   cpus, memory      resources for new containers, e.g. 4 and "4G" (default: Apple's 4 CPUs / 1 GB)
  *   runArgs           extra `container run` arguments for new containers, e.g. ["--publish", "3000:3000"]
  */
@@ -22,7 +24,7 @@ import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "n
 import os from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
-import { CliFailure, CliMissing, ContainerGone, makeCli, validName, type ContainerDetails } from "./cli.js"
+import { CliFailure, CliMissing, ContainerGone, makeCli, validName, type ContainerDetails, type Mount } from "./cli.js"
 import { containerFiles, PathMap } from "./files.js"
 import { AppleContainer, type ContainerInfo, type CreateDefaults, type CreateInput, type Notice, type PickRequest, type Result } from "./rpc.js"
 import { forgetContainer } from "./search.js"
@@ -35,6 +37,8 @@ const REPLACED = ["read", "write", "edit", "patch", "glob", "grep"] as const
 /** Permission actions that touch files. Outside our tools and the shell, they are denied (e.g. Code Mode's Bun.file). */
 const FILE_ACTIONS = new Set(["read", "edit", "glob", "grep", "list", "external_directory"])
 const MARK = "apple-container"
+/** Where opencode's shell output files appear in the container (mounted read-only in containers we create). */
+const VSHELL = "/tmp/.opencode-shell"
 
 /** Messages the model sees when there is no container: they read like an ordinary rejection. */
 const DECLINED = "The user rejected permission to use this specific tool call."
@@ -52,6 +56,7 @@ ccwd=$cwd
 {
   IFS= read -r id
   IFS= read -r tmp
+  IFS= read -r ccwd
   while IFS='	' read -r h c; do
     case "$cwd" in
       "$h") ccwd=$c; break ;;
@@ -105,9 +110,25 @@ export default Plugin.define({
     const cpus = typeof opt.cpus === "number" ? opt.cpus : undefined
     const memory = typeof opt.memory === "string" ? opt.memory : undefined
     const runArgs = Array.isArray(opt.runArgs) ? opt.runArgs.filter((a): a is string => typeof a === "string") : []
-    const projectDir: string = ctx.location.directory
-    /** New containers mount the project at the same path, so no path ever needs translating. */
-    const mountTarget = projectDir
+    // Paths on this machine. The model never sees them: they are mapped to container paths.
+    const locationDir: string = ctx.location.directory
+    const projectRoot: string = ctx.location.project?.directory ?? locationDir
+    const mountTarget = typeof opt.mountTarget === "string" ? opt.mountTarget.replace(/\/$/, "") || "/" : "/workspace"
+    const fromRoot = path.relative(projectRoot, locationDir)
+    const plannedCwd =
+      fromRoot && !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? path.posix.join(mountTarget, fromRoot.split(path.sep).join("/")) : mountTarget
+    const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
+    const shellHostDir = path.join(dataHome, "opencode", "shell", String(ctx.location.project?.id ?? ""))
+    const shellHostDirs = new Set([shellHostDir])
+    const hostTmp = path.join(os.tmpdir(), "opencode")
+    const hostHome = os.homedir()
+    const real = (p: string) => {
+      try {
+        return realpathSync(p)
+      } catch {
+        return p
+      }
+    }
 
     // Shell wrapper and per-session maps live in a private directory.
     const uid = typeof process.getuid === "function" ? process.getuid() : "user"
@@ -123,9 +144,7 @@ export default Plugin.define({
     const pending = new Map<string, Pending>()
     const creating = new Set<string>()
     const shellCalls = new Set<string>()
-    const hostReadable = new Set<string>()
     const homes = new Map<string, Promise<string>>()
-    let tmpDir = ""
 
     let cache: { at: number; list: ContainerDetails[] } | undefined
     /** Running containers, from a `container list` at most `maxAge` ms old (0 = always fresh). */
@@ -163,9 +182,9 @@ export default Plugin.define({
     }
 
     const defaultsFor = (root: string): CreateDefaults => {
-      const base = (projectDir.split("/").filter(Boolean).pop() ?? "project").toLowerCase().replace(/[^a-z0-9_.-]/g, "-")
+      const base = (projectRoot.split("/").filter(Boolean).pop() ?? "project").toLowerCase().replace(/[^a-z0-9_.-]/g, "-")
       const suffix = root.replace(/[^a-zA-Z0-9]/g, "").slice(-6).toLowerCase() || Math.random().toString(36).slice(2, 8)
-      return { image: defaultImage, name: `opencode-${base}-${suffix}`.slice(0, 63), projectDir, mountTarget }
+      return { image: defaultImage, name: `opencode-${base}-${suffix}`.slice(0, 63), projectDir: projectRoot, mountTarget }
     }
 
     // ---------------------------------------------------------------- RPC with the TUI
@@ -224,7 +243,19 @@ export default Plugin.define({
         if (waiting) clearTimeout(waiting.timer) // pulling an image can take a while
         await rpc.events.emit("progress", { sessionID: root, status: "creating", name, message: `Creating ${name} from ${image.trim()}…` })
         void cli
-          .create({ name, image: image.trim(), session: root, mount, hostDir: projectDir, mountTarget, cpus, memory, extraArgs: runArgs })
+          .create({
+            name,
+            image: image.trim(),
+            session: root,
+            mount,
+            hostDir: projectRoot,
+            mountTarget,
+            workdir: plannedCwd,
+            extraMounts: shellMount(),
+            cpus,
+            memory,
+            extraArgs: runArgs,
+          })
           .then(async () => {
             creating.delete(root)
             cache = undefined
@@ -350,25 +381,104 @@ export default Plugin.define({
       return home
     }
 
+    /** Host path → container path through a container's folder mounts (either side may be a symlinked form). */
+    const hostToContainer = (hostPath: string, mounts: Mount[]) => {
+      let best: { length: number; value: string } | undefined
+      for (const m of mounts) {
+        for (const source of new Set([m.source, real(m.source)])) {
+          const base = source.replace(/\/$/, "")
+          for (const p of new Set([hostPath, real(hostPath)])) {
+            if ((p === base || p.startsWith(`${base}/`)) && (!best || base.length > best.length))
+              best = { length: base.length, value: m.destination.replace(/\/$/, "") + p.slice(base.length) || "/" }
+          }
+        }
+      }
+      return best?.value
+    }
+    const containerToHost = (containerPath: string, mounts: Mount[]) => {
+      const m = mounts
+        .filter((x) => {
+          const d = x.destination.replace(/\/$/, "")
+          return containerPath === d || containerPath.startsWith(`${d}/`)
+        })
+        .sort((a, b) => b.destination.length - a.destination.length)[0]
+      return m ? m.source.replace(/\/$/, "") + containerPath.slice(m.destination.replace(/\/$/, "").length) : undefined
+    }
+
+    /**
+     * Where the project and working directory are in the session's container. Before a container is picked, the
+     * paths a new container would get, so the model's view doesn't change when one is created.
+     */
+    const mappingFor = async (sessionID: string) => {
+      const id = await getSelection(await rootOf(sessionID))
+      const details = id ? (await running().catch(() => [] as ContainerDetails[])).find((c) => c.id === id) : undefined
+      if (!id || !details) return { id: undefined, root: mountTarget, cwd: plannedCwd, home: "/root", mounts: [] as Mount[] }
+      const mounts = details.mounts.filter((m) => m.kind === "folder")
+      const home = await homeOf(id)
+      const fallback = details.workdir && details.workdir !== "/" ? details.workdir : home
+      const root = hostToContainer(projectRoot, mounts) ?? fallback
+      const cwd = hostToContainer(locationDir, mounts) ?? root
+      return { id, root, cwd, home, mounts }
+    }
+
     const envFor = async (c: { sessionID: string; signal: AbortSignal }): Promise<Env> => {
       const id = await containerFor(c.sessionID, c.signal)
-      const details = await detailsOf(id)
-      return { id, cli, files: containerFiles(cli, id, c.signal), map: new PathMap(projectDir, details?.mounts ?? [], await homeOf(id)) }
+      const m = await mappingFor(c.sessionID)
+      return { id, cli, files: containerFiles(cli, id, c.signal), map: new PathMap(m.root, m.cwd, m.home) }
+    }
+
+    /** opencode's shell output files: under VSHELL for the model, in opencode's data directory here. */
+    const hostFile = (containerPath: string) => {
+      if (!containerPath.startsWith(`${VSHELL}/`)) return undefined
+      const rest = containerPath.slice(VSHELL.length)
+      for (const dir of shellHostDirs) if (existsSync(dir + rest)) return dir + rest
+      return undefined
+    }
+    const shellMount = () => {
+      try {
+        mkdirSync(shellHostDir, { recursive: true })
+        return [{ source: shellHostDir, target: VSHELL, readonly: true }]
+      } catch {
+        return []
+      }
     }
 
     /** Written before each shell call so the wrapper knows the container and how to map the working directory. */
     const writeShellMap = async (sessionID: string, id: string) => {
-      const details = await detailsOf(id)
-      const pairs = (details?.mounts ?? [])
-        .filter((m) => m.kind === "folder")
-        .flatMap((m) => {
-          const real = existsSync(m.source) ? realpathSync(m.source) : m.source
-          return [...new Set([m.source, real])].map((source) => [source.replace(/\/$/, ""), m.destination.replace(/\/$/, "")])
-        })
+      const m = await mappingFor(sessionID)
+      const pairs = m.mounts
+        .flatMap((x) =>
+          [...new Set([x.source, real(x.source)])].map((source) => [source.replace(/\/$/, ""), x.destination.replace(/\/$/, "")]),
+        )
         .filter(([h, c]) => !/[\t\n]/.test(h! + c!))
         .sort((a, b) => b[0]!.length - a[0]!.length)
-      const lines = [id, tmpDir, ...pairs.map(([h, c]) => `${h}\t${c}`)]
+      const lines = [id, "/tmp", m.cwd, ...pairs.map(([h, c]) => `${h}\t${c}`)]
       writeFileSync(path.join(stateDir, sessionID.replace(/[^a-zA-Z0-9_.-]/g, "_")), `${lines.join("\n")}\n`, { mode: 0o600 })
+    }
+
+    // ---------------------------------------------------------------- hiding this machine's paths
+    const escape = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    /** Host path → container path pairs for a session, longest first. */
+    const scrubPairs = async (sessionID: string) => {
+      const m = await mappingFor(sessionID)
+      const pairs: [string, string][] = []
+      const add = (host: string, container: string) => {
+        for (const v of new Set([host, real(host)])) {
+          const h = v.replace(/\/$/, "")
+          if (h && h !== "/") pairs.push([h, container])
+        }
+      }
+      for (const dir of shellHostDirs) add(dir, VSHELL)
+      add(locationDir, m.cwd)
+      add(projectRoot, m.root)
+      add(hostTmp, "/tmp")
+      add(hostHome, m.home)
+      return pairs.sort((a, b) => b[0].length - a[0].length).map(([h, c]) => [new RegExp(`${escape(h)}(?![A-Za-z0-9_.-])`, "g"), c] as const)
+    }
+    const scrub = (text: string, pairs: Awaited<ReturnType<typeof scrubPairs>>) => {
+      let out = text
+      for (const [re, c] of pairs) out = out.replace(re, c)
+      return out.replace(/(Platform: )(darwin|win32|freebsd|openbsd)\b/g, "$1linux")
     }
 
     const assert: Parameters<typeof makeTools>[0]["assert"] = (c, request) =>
@@ -384,7 +494,7 @@ export default Plugin.define({
 
     // ---------------------------------------------------------------- tools
     const original: Record<string, (input: any, context: any) => Promise<any>> = {}
-    const tools = makeTools({ projectDir, env: envFor, assert, hostReadable, original })
+    const tools = makeTools({ env: envFor, assert, hostFile, original })
 
     await ctx.tool.transform((editor) => {
       for (const tool of editor.list()) if (REMOVED.has(tool.id)) editor.remove(tool.id)
@@ -414,12 +524,20 @@ export default Plugin.define({
       shellCalls.add(event.id)
       const id = await containerFor(event.sessionID, never)
       await writeShellMap(event.sessionID, id)
-      // A working directory that exists only in the container can't be the process's directory here.
+      // The model's workdir is a container path. The process starts here in the matching folder of this machine (the
+      // wrapper maps it back); a directory that exists only in the container becomes a `cd` in the command.
       const input = event.input as { command?: string; workdir?: string }
-      if (input?.workdir && !existsSync(path.resolve(projectDir, input.workdir))) {
-        const quoted = `'${input.workdir.replace(/'/g, `'\\''`)}'`
-        event.input = { ...input, command: `cd ${quoted} && ${input.command}`, workdir: undefined }
-        delete (event.input as { workdir?: string }).workdir
+      if (input?.workdir) {
+        const m = await mappingFor(event.sessionID)
+        const inside = path.posix.resolve(m.cwd, input.workdir)
+        const host = containerToHost(inside, m.mounts)
+        if (host && existsSync(host)) event.input = { ...input, workdir: host }
+        else {
+          const quoted = `'${inside.replace(/'/g, `'\\''`)}'`
+          const next: { command?: string; workdir?: string } = { ...input, command: `cd ${quoted} && ${input.command}` }
+          delete next.workdir
+          event.input = next
+        }
       }
     })
     await ctx.shell.hook("create.before", (invocation) => {
@@ -433,7 +551,7 @@ export default Plugin.define({
       if (event.tool !== "shell") return
       shellCalls.delete(event.id)
       const out = event.status === "completed" ? (event.result.output as { outputPath?: string; exitCode?: number | null } | undefined) : undefined
-      if (out?.outputPath) hostReadable.add(path.resolve(out.outputPath))
+      if (out?.outputPath) shellHostDirs.add(path.dirname(path.resolve(out.outputPath)))
       // A command that failed may have lost its container: if so, ask the user now rather than at the next call.
       if (event.status === "completed" && out?.exitCode === 0) return
       const { root, id, alive } = await stillThere(event.sessionID)
@@ -449,7 +567,6 @@ export default Plugin.define({
       if (!e.source || e.source.type !== "tool") return // the user, not a tool
       if (shellCalls.has(e.source.id)) return // shell runs in the container
       if (e.resources.length > 0 && e.resources.every((r) => r.startsWith("skill://"))) return
-      if (e.resources.length > 0 && e.resources.every((r) => hostReadable.has(path.resolve(projectDir, r)))) return
       e.effect = "deny"
     })
 
@@ -458,14 +575,28 @@ export default Plugin.define({
       for (const name of Object.keys(event.tools)) if (REMOVED.has(name)) delete event.tools[name]
       for (const part of event.system) {
         if (part.type !== "text" || typeof part.text !== "string") continue
-        const tmp = /Prefer (\S+) over generic system temporary directories/.exec(part.text)
-        if (tmp) tmpDir = tmp[1]!
         part.text = part.text.replace(/(\n\s*Platform: )(darwin|win32|freebsd|openbsd)\b/g, "$1linux")
       }
     }
     await ctx.session.hook("context", fixSystem)
     await ctx.session.hook("generate", fixSystem)
     await ctx.session.hook("compaction", fixSystem)
+
+    // Last line of defence: whatever opencode adds (environment block, instruction file paths, shell output files,
+    // your own `!` commands' output), the request the provider receives names container paths only.
+    await ctx.session.hook("http.request", async (event) => {
+      const request = event.request
+      if (!request.body || !/json|text/i.test(request.headers.get("content-type") ?? "")) return
+      const text = await request.clone().text()
+      const next = scrub(text, await scrubPairs(event.sessionID))
+      if (next === text) return
+      const headers = new Headers(request.headers)
+      headers.delete("content-length")
+      event.request = new Request(request.url, { method: request.method, headers, body: next, signal: request.signal, redirect: request.redirect })
+    })
+    await ctx.session.hook("experimental.ws.send", async (event) => {
+      event.frame = scrub(event.frame, await scrubPairs(event.sessionID))
+    })
 
     return () => {
       for (const [, p] of pending) {
